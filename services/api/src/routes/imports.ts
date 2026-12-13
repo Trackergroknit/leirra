@@ -1,0 +1,538 @@
+import type { FastifyInstance } from "fastify";
+import { z } from "zod";
+import { and, count, desc, eq, inArray } from "drizzle-orm";
+import { loans, screenshotImports, transactions, trResolvedEvents } from "@portfolio/db";
+import { toDateKey } from "@portfolio/core";
+import { groupUnmappedEvents } from "../services/pytr/unmapped.js";
+import { type ParsedTransaction } from "@portfolio/schema";
+import { classifyMatchByParser } from "../services/parsers/dedup.js";
+import { isEnrichmentCapable, parserCarriesDocument } from "../services/import-policy.js";
+import { findCommittedDuplicates } from "../services/parsers/likely-duplicates.js";
+import {
+  deleteReceiptsForImport,
+  getDocumentSummariesForImports,
+  getOriginalFilenamesForImports,
+} from "../storage/receipts.js";
+import { ownedPortfolio } from "./helpers.js";
+import { loadImportRows } from "../services/import-rows.js";
+import { reassignTransactions } from "../services/reassign.js";
+import { enqueueRecompute } from "../services/scheduler.js";
+import { registerConfirmImportRoute } from "./imports/confirm.js";
+import { registerParseImportRoutes } from "./imports/parse.js";
+import { registerEnrichRoute } from "./imports/enrich.js";
+import { registerResolveManualRoute } from "./imports/resolve-manual.js";
+import {
+  withDerivationCache,
+  createStore,
+  userScopedKey,
+  importListKey,
+  bumpImportListVersion,
+} from "../lib/derivation-cache.js";
+
+const importsCache = createStore<{ rows: unknown[]; importCount: number }>();
+const importDetailCache = createStore<{
+  id: string;
+  portfolioId: string | null;
+  parser: string | null;
+  status: string | null;
+  hasDraft: boolean;
+  hasBooked: boolean;
+  drafts: unknown[];
+  contracts: unknown[];
+  errors: { line: number; message: string }[];
+}>();
+
+// Batch hard-delete of discarded imports. Mirrors transactions' bulk-delete so the
+// web "clear all" fires one request instead of N parallel DELETE /clear calls (which
+// trip the global rate limiter — issue surfaced after a bulk import undo).
+const bulkClearSchema = z.object({
+  ids: z.array(z.string().uuid()).min(1),
+});
+
+export async function importsRoute(app: FastifyInstance) {
+  // Upload/parse routes — POST /imports/csv and POST /imports/screenshot, plus their
+  // parser-dispatch + upload-time dedup machinery (./imports/parse.ts). Called directly
+  // (not app.register) so the handlers share this encapsulation context.
+  registerParseImportRoutes(app);
+
+  async function ownedImport(userId: string, importId: string) {
+    const [imp] = await app.db
+      .select()
+      .from(screenshotImports)
+      .where(and(eq(screenshotImports.id, importId), eq(screenshotImports.userId, userId)))
+      .limit(1);
+    return imp ?? null;
+  }
+
+  type OwnedImport = NonNullable<Awaited<ReturnType<typeof ownedImport>>>;
+
+  // Discard a draft (draft → discarded): for pytr/ibkr durably record the events as
+  // discarded so the next sync doesn't resurface them, drop any staged documents, then
+  // flip the status. Shared by POST /imports/:id/discard and the bulk path so both apply
+  // identical side effects. Returns how many resolved-events rows were recorded.
+  async function discardImportRow(imp: OwnedImport): Promise<number> {
+    let resolvedEventsRecorded = 0;
+    const isSyncParser = (imp.parser === "pytr" || imp.parser === "ibkr") && imp.portfolioId;
+    if (isSyncParser) {
+      const source = imp.parser as "pytr" | "ibkr";
+      const parsed = (imp.parsedJson ?? {}) as {
+        drafts?: { externalId?: string | null }[];
+        errors?: { eventId?: string | null }[];
+      };
+      const ids = [
+        ...(parsed.drafts ?? []).map((d) => d.externalId),
+        ...(parsed.errors ?? []).map((e) => e.eventId),
+      ].filter((x): x is string => Boolean(x));
+      if (ids.length) {
+        await app.db
+          .insert(trResolvedEvents)
+          .values(
+            ids.map((eventId) => ({
+              portfolioId: imp.portfolioId!,
+              source,
+              eventId,
+              resolution: "discarded",
+            })),
+          )
+          .onConflictDoNothing();
+        resolvedEventsRecorded = ids.length;
+      }
+    }
+    await deleteReceiptsForImport(app, imp.id);
+    await app.db
+      .update(screenshotImports)
+      .set({ status: "discarded" })
+      .where(eq(screenshotImports.id, imp.id));
+    bumpImportListVersion(imp.userId);
+    return resolvedEventsRecorded;
+  }
+
+  // Undo a confirmed import (confirmed → discarded): remove the transactions + loans it
+  // wrote, drop its documents, flip the status, and enqueue a recompute for each affected
+  // (portfolio, day) so derived snapshots/holdings don't go stale. Shared by DELETE
+  // /imports/:id and the bulk path. Returns how many transactions were removed.
+  async function undoImportRow(imp: OwnedImport): Promise<number> {
+    const removed = await app.db
+      .delete(transactions)
+      .where(eq(transactions.importId, imp.id))
+      .returning();
+    await app.db.delete(loans).where(eq(loans.importId, imp.id));
+    await deleteReceiptsForImport(app, imp.id);
+    await app.db
+      .update(screenshotImports)
+      .set({ status: "discarded" })
+      .where(eq(screenshotImports.id, imp.id));
+    // Recompute each distinct (portfolio, day) the removed rows touched (mirrors the
+    // single-transaction delete, which the per-import undo historically skipped).
+    const days = new Set<string>();
+    for (const t of removed) {
+      days.add(`${t.portfolioId}|${toDateKey(t.executedAt)}`);
+    }
+    for (const key of days) {
+      const [pid, day] = key.split("|");
+      await enqueueRecompute(pid, day);
+    }
+    bumpImportListVersion(imp.userId);
+    return removed.length;
+  }
+
+  const loadImportList = (id: string) =>
+    withDerivationCache(importsCache, importListKey(id), async () => {
+      const rows = await app.db
+        .select({
+          id: screenshotImports.id,
+          portfolioId: screenshotImports.portfolioId,
+          parser: screenshotImports.parser,
+          status: screenshotImports.status,
+          confidence: screenshotImports.confidence,
+          parsedJson: screenshotImports.parsedJson,
+          batchId: screenshotImports.batchId,
+          createdAt: screenshotImports.createdAt,
+        })
+        .from(screenshotImports)
+        .where(eq(screenshotImports.userId, id))
+        .orderBy(desc(screenshotImports.createdAt));
+      const confirmedIds = rows.filter((r) => r.status === "confirmed").map((r) => r.id);
+      const allIds = rows.map((r) => r.id);
+      const syncImportIds = rows
+        .filter((r) => r.parser === "pytr" || r.parser === "ibkr")
+        .map((r) => r.id);
+      const [docByImport, filenameByImport, syncCountRows] = await Promise.all([
+        getDocumentSummariesForImports(app, confirmedIds),
+        getOriginalFilenamesForImports(app, allIds),
+        syncImportIds.length
+          ? app.db
+              .select({ importId: transactions.importId, n: count() })
+              .from(transactions)
+              .where(inArray(transactions.importId, syncImportIds))
+              .groupBy(transactions.importId)
+          : [],
+      ]);
+      const syncCountByImport = new Map(
+        (Array.isArray(syncCountRows) ? syncCountRows : []).map((r) => [r.importId, r.n]),
+      );
+      const result = rows.map((r) => {
+        const parsed = (r.parsedJson ?? {}) as { drafts?: unknown[] };
+        const document = r.status === "confirmed" ? (docByImport.get(r.id) ?? null) : null;
+        const isSync = r.parser === "pytr" || r.parser === "ibkr";
+        return {
+          id: r.id,
+          portfolioId: r.portfolioId,
+          parser: r.parser,
+          status: r.status,
+          confidence: r.confidence,
+          count: isSync
+            ? (syncCountByImport.get(r.id) ?? 0)
+            : Array.isArray(parsed.drafts)
+              ? parsed.drafts.length
+              : 0,
+          batchId: r.batchId,
+          createdAt: r.createdAt,
+          document,
+          originalFilename: filenameByImport.get(r.id) ?? null,
+        };
+      });
+      return { rows: result, importCount: rows.length };
+    });
+
+  // List the current user's imports (newest first) — id, status, parser, draft count,
+  // and document summary if one has been retained (#231). Cache key includes a per-user
+  // version stamp so confirm/discard/undo can invalidate just this user's view without
+  // touching another user's cache (see bumpImportListVersion).
+  app.get("/imports", { preHandler: app.authenticate }, async (request, reply) => {
+    const id = request.userId;
+    // `?batchId=` narrows to one upload batch; filtered after the cached per-user list.
+    const rawBatchId = (request.query as { batchId?: unknown } | null)?.batchId;
+    const batchFilter = rawBatchId === undefined ? null : z.string().uuid().safeParse(rawBatchId);
+    if (batchFilter && !batchFilter.success) {
+      return reply.code(400).send({ error: "invalid_batch_id" });
+    }
+    const { rows, importCount } = await loadImportList(id);
+    request.timingName = "GET /imports";
+    request.timingMeta = { importCount };
+    if (batchFilter?.success) {
+      return (rows as { batchId: string | null }[]).filter((r) => r.batchId === batchFilter.data);
+    }
+    return rows;
+  });
+
+  // Change a draft import's target depot. Touches only `portfolio_id`: the drafts' content and
+  // dedup keys stay as parsed, and confirm still re-checks the depot.
+  app.patch<{ Params: { importId: string } }>(
+    "/imports/:importId",
+    { preHandler: app.authenticate },
+    async (request, reply) => {
+      const id = request.userId;
+      const imp = await ownedImport(id, request.params.importId);
+      if (!imp) return reply.code(404).send({ error: "import_not_found" });
+      const { portfolioId } = z.object({ portfolioId: z.string().uuid() }).parse(request.body);
+      if (!(await ownedPortfolio(app, id, portfolioId))) {
+        return reply.code(404).send({ error: "portfolio_not_found" });
+      }
+      if (imp.status !== "draft") return reply.code(409).send({ error: "import_not_draft" });
+      const [updated] = await app.db
+        .update(screenshotImports)
+        .set({ portfolioId })
+        .where(
+          and(
+            eq(screenshotImports.id, imp.id),
+            eq(screenshotImports.userId, id),
+            eq(screenshotImports.status, "draft"),
+          ),
+        )
+        .returning({ id: screenshotImports.id });
+      if (!updated) return reply.code(409).send({ error: "import_not_draft" });
+      bumpImportListVersion(id);
+      const { rows } = await loadImportList(id);
+      return (rows as { id: string }[]).find((r) => r.id === imp.id);
+    },
+  );
+
+  // Safety net: aggregate event types that reached the importer but have no mapping yet
+  // (TR `unmapped_event_type` / `unparseable_event`), so a future gap is self-announcing on
+  // the Settings › Data & connections page and the admin panel instead of buried in a single import's errors JSON. Grouped
+  // by event type (falling back to the message for the null-eventType / unparseable case),
+  // scoped to the user's non-discarded imports, most-frequent first.
+  app.get("/imports/unmapped-types", { preHandler: app.authenticate }, async (request) => {
+    const id = request.userId;
+    const rows = await app.db
+      .select()
+      .from(screenshotImports)
+      .where(eq(screenshotImports.userId, id))
+      .orderBy(desc(screenshotImports.createdAt));
+    return groupUnmappedEvents(rows);
+  });
+
+  // Discard a draft import (draft → discarded). Confirmed imports are undone via DELETE.
+  app.post<{ Params: { importId: string } }>(
+    "/imports/:importId/discard",
+    { preHandler: app.authenticate },
+    async (request, reply) => {
+      const id = request.userId;
+      const imp = await ownedImport(id, request.params.importId);
+      if (!imp) return reply.code(404).send({ error: "import_not_found" });
+      if (imp.status === "confirmed") {
+        return reply.code(409).send({ error: "already_confirmed" });
+      }
+      const resolvedEventsRecorded = await discardImportRow(imp);
+      request.log.info(
+        { importId: imp.id, parser: imp.parser, resolvedEventsRecorded },
+        "import discarded",
+      );
+      reply.code(204);
+      return null;
+    },
+  );
+
+  // Undo an import: remove any transactions it wrote, then mark it discarded.
+  app.delete<{ Params: { importId: string } }>(
+    "/imports/:importId",
+    { preHandler: app.authenticate },
+    async (request, reply) => {
+      const id = request.userId;
+      const imp = await ownedImport(id, request.params.importId);
+      if (!imp) return reply.code(404).send({ error: "import_not_found" });
+      const removed = await undoImportRow(imp);
+      request.log.info({ importId: imp.id, removedTransactions: removed }, "import undone");
+      return { removed };
+    },
+  );
+
+  // Reassign every transaction this import wrote to another portfolio (fix a wrong-portfolio
+  // import in one action). Delegates to the shared mover: dedup-index conflicts and
+  // financed-gold legs are skipped and reported; source + target are recomputed.
+  app.post<{ Params: { importId: string } }>(
+    "/imports/:importId/reassign",
+    { preHandler: app.authenticate },
+    async (request, reply) => {
+      const id = request.userId;
+      const imp = await ownedImport(id, request.params.importId);
+      if (!imp) return reply.code(404).send({ error: "import_not_found" });
+      const { targetPortfolioId } = z
+        .object({ targetPortfolioId: z.string().uuid() })
+        .parse(request.body);
+      if (!(await ownedPortfolio(app, id, targetPortfolioId))) {
+        return reply.code(404).send({ error: "portfolio_not_found" });
+      }
+      const res = await reassignTransactions(app.db, {
+        importId: imp.id,
+        toPortfolioId: targetPortfolioId,
+      });
+      bumpImportListVersion(id);
+      for (const { portfolioId: pid, day } of res.recompute) await enqueueRecompute(pid, day);
+      request.log.info(
+        { importId: imp.id, ...res, recompute: res.recompute.length },
+        "import reassigned",
+      );
+      return {
+        moved: res.moved,
+        skippedConflicts: res.skippedConflicts,
+        skippedLoans: res.skippedLoans,
+      };
+    },
+  );
+
+  // Batch hard-delete of discarded imports — one request for the web "clear all" instead
+  // of N parallel DELETE /clear calls. Scoped to the user and to discarded rows; ids that
+  // aren't owned-and-discarded are silently skipped (same forgiving contract as the
+  // transactions bulk-delete). Returns how many rows were actually removed.
+  app.post<{ Body: { ids?: unknown } }>(
+    "/imports/bulk-clear",
+    { preHandler: app.authenticate },
+    async (request) => {
+      const id = request.userId;
+      const { ids } = bulkClearSchema.parse(request.body);
+      const cleared = await app.db
+        .delete(screenshotImports)
+        .where(
+          and(
+            eq(screenshotImports.userId, id),
+            eq(screenshotImports.status, "discarded"),
+            inArray(screenshotImports.id, ids),
+          ),
+        )
+        .returning({ id: screenshotImports.id });
+      if (cleared.length > 0) bumpImportListVersion(id);
+      request.log.info({ requested: ids.length, cleared: cleared.length }, "imports bulk-cleared");
+      return { cleared: cleared.length };
+    },
+  );
+
+  // Batch delete of a mixed selection — one request instead of N per-row discard/undo/clear
+  // calls (each followed by a route refresh), which is what trips the rate limiter when
+  // cleaning up a large upload batch. Dispatches per current status, reusing the exact
+  // per-row side effects: draft → discard, confirmed → undo (remove its transactions/loans),
+  // discarded → hard clear. Forgiving contract: ids not owned by the user are silently
+  // skipped. Two-step semantics preserved — undo/discard leave the row as `discarded` (the
+  // audit trail); a follow-up bulk-delete of those same ids then clears them.
+  app.post<{ Body: { ids?: unknown } }>(
+    "/imports/bulk-delete",
+    { preHandler: app.authenticate },
+    async (request) => {
+      const id = request.userId;
+      const { ids } = bulkClearSchema.parse(request.body);
+      const owned = await app.db
+        .select()
+        .from(screenshotImports)
+        .where(and(eq(screenshotImports.userId, id), inArray(screenshotImports.id, ids)));
+      let discarded = 0;
+      let undone = 0;
+      let cleared = 0;
+      let removedTransactions = 0;
+      for (const imp of owned) {
+        if (imp.status === "draft") {
+          await discardImportRow(imp);
+          discarded += 1;
+        } else if (imp.status === "confirmed") {
+          removedTransactions += await undoImportRow(imp);
+          undone += 1;
+        } else {
+          // already discarded → hard clear the row
+          await app.db.delete(screenshotImports).where(eq(screenshotImports.id, imp.id));
+          cleared += 1;
+        }
+      }
+      if (discarded + undone + cleared > 0) bumpImportListVersion(id);
+      request.log.info(
+        { requested: ids.length, discarded, undone, cleared, removedTransactions },
+        "imports bulk-deleted",
+      );
+      return { discarded, undone, cleared, removedTransactions };
+    },
+  );
+
+  // Hard-delete a discarded import row. Only works on discarded rows (which provably have
+  // no child transactions/loans — both FK columns are onDelete:"set null"). Safe vs TR
+  // sync: trResolvedEvents has no FK to screenshot_imports; events are written before the
+  // row is discarded, so deleting the row doesn't resurface them.
+  app.delete<{ Params: { importId: string } }>(
+    "/imports/:importId/clear",
+    { preHandler: app.authenticate },
+    async (request, reply) => {
+      const id = request.userId;
+      const imp = await ownedImport(id, request.params.importId);
+      if (!imp) return reply.code(404).send({ error: "import_not_found" });
+      if (imp.status !== "discarded") {
+        return reply.code(409).send({ error: "not_discarded" });
+      }
+      await app.db.delete(screenshotImports).where(eq(screenshotImports.id, imp.id));
+      bumpImportListVersion(id);
+      request.log.info({ importId: imp.id }, "import cleared");
+      reply.code(204);
+      return null;
+    },
+  );
+
+  // Fetch a single import with its parsed drafts (owner only) — powers reviewing an
+  // already-staged draft (e.g. a Trade Republic sync) from the import history.
+  app.get<{ Params: { importId: string } }>(
+    "/imports/:importId",
+    { preHandler: app.authenticate },
+    async (request, reply) => {
+      const id = request.userId;
+      const { importId } = request.params;
+      const result = await withDerivationCache(
+        importDetailCache,
+        userScopedKey("importDetail", id, importId),
+        async () => {
+          const imp = await ownedImport(id, importId);
+          if (!imp) return null;
+          const parsed = (imp.parsedJson ?? {}) as {
+            drafts?: unknown[];
+            contracts?: unknown[];
+            errors?: { line: number; message: string }[];
+          };
+          // A proposal written into the ledger leaves the record `confirmed`; only its rows say
+          // whether a draft still waits. Without rows, the record's own status decides.
+          const rows = (await loadImportRows(app.db, [imp.id])).get(imp.id);
+          return {
+            id: imp.id,
+            portfolioId: imp.portfolioId,
+            parser: imp.parser,
+            status: imp.status,
+            hasDraft: rows ? rows.hasDraft : imp.status === "draft",
+            hasBooked: rows ? rows.hasBooked : imp.status === "confirmed",
+            drafts: Array.isArray(parsed.drafts) ? parsed.drafts : [],
+            contracts: Array.isArray(parsed.contracts) ? parsed.contracts : [],
+            errors: Array.isArray(parsed.errors) ? parsed.errors : [],
+          };
+        },
+      );
+      if (!result) return reply.code(404).send({ error: "import_not_found" });
+      request.timingName = "GET /imports/:importId";
+      request.timingMeta = { importId };
+      return result;
+    },
+  );
+
+  // Preview-check: run the economic duplicate analysis for a specific target portfolio
+  // and return per-draft annotations (kind: "enrichment" | "duplicate", matchedTransactionId,
+  // etc.). Does NOT persist anything — lets the review screen show badges immediately after
+  // the user selects/changes the portfolio, before the user clicks Confirm.
+  app.post<{ Params: { importId: string } }>(
+    "/imports/:importId/duplicates",
+    { preHandler: app.authenticate },
+    async (request, reply) => {
+      const id = request.userId;
+      const imp = await ownedImport(id, request.params.importId);
+      if (!imp) return reply.code(404).send({ error: "import_not_found" });
+
+      const { portfolioId } = z.object({ portfolioId: z.string().uuid() }).parse(request.body);
+      if (!(await ownedPortfolio(app, id, portfolioId))) {
+        return reply.code(404).send({ error: "portfolio_not_found" });
+      }
+
+      const parsed = (imp.parsedJson ?? {}) as { drafts?: ParsedTransaction[] };
+      const drafts: ParsedTransaction[] = Array.isArray(parsed.drafts) ? parsed.drafts : [];
+      if (drafts.length === 0) return { annotations: [] };
+
+      const matches = await findCommittedDuplicates(app.db, portfolioId, drafts);
+
+      // Classify against the import's *raw* parser tag — `classifyMatchByParser` converts it
+      // to a tx source internally, so passing an already-converted source here would
+      // double-convert ("dkb-pdf" → "pdf" → "screenshot") and mis-badge PDF re-imports.
+      // The enrichment-capability rule is shared with the confirm gate (import-policy.ts) so
+      // this preview and the authoritative classification can never disagree.
+      const incomingParser = imp.parser ?? "csv";
+      const importHasDocument = parserCarriesDocument(incomingParser);
+      const isoDay = (v: Date | string) =>
+        (v instanceof Date ? v.toISOString() : new Date(v).toISOString()).slice(0, 10);
+
+      const annotations = matches.map(({ draftIndex, matched }) => {
+        const d = drafts[draftIndex];
+        const hasTaxComponents = d.taxComponents && Object.keys(d.taxComponents).length > 0;
+        const draftHasEnrichment = isEnrichmentCapable({
+          hasStagedDocument: importHasDocument,
+          hasTaxComponents: !!hasTaxComponents,
+        });
+        const kind = classifyMatchByParser(
+          incomingParser,
+          matched.source ?? "csv",
+          draftHasEnrichment,
+        );
+        return {
+          draftIndex,
+          kind,
+          matchedTransactionId: matched.id,
+          matchedSource: matched.source,
+          matchedExecutedAt: isoDay(matched.executedAt),
+          name: d.name ?? d.isin ?? d.ticker ?? null,
+          action: d.action,
+          quantity: d.quantity,
+          executedAt: isoDay(d.executedAt),
+        };
+      });
+
+      return { annotations };
+    },
+  );
+
+  // Confirm an import: write the (possibly edited) drafts as transactions (./imports/confirm.ts).
+  registerConfirmImportRoute(app);
+
+  // Close an assistant draft the user added through the By hand form (./imports/resolve-manual.ts).
+  registerResolveManualRoute(app);
+
+  // Enrich existing confirmed transactions + document URL endpoint.
+  registerEnrichRoute(app);
+}

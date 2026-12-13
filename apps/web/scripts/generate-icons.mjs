@@ -1,0 +1,89 @@
+// Writes the app icon (public/icon.svg) and rasterises it into the PNG sizes a PWA needs, plus
+// the iOS splash screens. Run once after changing the mark; the outputs are committed so
+// production builds need no image tooling. Usage: `npm run generate-icons --workspace @portfolio/web`.
+//
+// The mark is neutral (DESIGN.md: no brand accent): the Layers glyph in the ground colour on an
+// ink rounded square, as the default dark theme draws it.
+import sharp from "sharp";
+import { mkdir, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { PALETTE, brandTile } from "./brand.mjs";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const publicDir = join(here, "..", "public");
+const iconsDir = join(publicDir, "icons");
+
+// Rounded tile (transparent corners): the favicon / "any"-purpose icon.
+const roundedSvg =
+  `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">` +
+  `${brandTile(64)}</svg>\n`;
+await writeFile(join(publicDir, "icon.svg"), roundedSvg);
+
+// Full-bleed opaque square — for maskable (OS applies its own mask) and apple-touch (iOS rounds
+// the corners itself). The glyph is sized to sit inside the maskable safe zone.
+const squareSvg = Buffer.from(
+  `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">` +
+    `${brandTile(64, { rounded: false })}</svg>`,
+);
+
+await mkdir(iconsDir, { recursive: true });
+
+const render = (input, size, out) =>
+  sharp(input, { density: 512 }).resize(size, size).png().toFile(join(iconsDir, out));
+
+await Promise.all([
+  render(Buffer.from(roundedSvg), 192, "icon-192.png"),
+  render(Buffer.from(roundedSvg), 512, "icon-512.png"),
+  render(squareSvg, 512, "maskable-512.png"),
+  render(squareSvg, 180, "apple-touch-icon.png"),
+]);
+
+console.log("Generated icon.svg and PWA icons → public/icons/");
+
+// --- iOS splash screens (apple-touch-startup-image), issue #99 ---------------------------
+// iOS Safari doesn't auto-generate a launch screen for installed PWAs (unlike
+// Android/Chrome), so without these the app opens to a blank white flash before first
+// paint — jarring against the dark theme. A curated subset of current common devices;
+// extendable later. Keep this list in sync with `SPLASH_DEVICES` in
+// `src/components/ios-splash-links.tsx`, which renders the matching <link> tags.
+const SPLASH_DEVICES = [
+  { name: "iphone-se", width: 375, height: 667, dpr: 2 },
+  { name: "iphone-pro", width: 393, height: 852, dpr: 3 },
+  { name: "iphone-pro-max", width: 430, height: 932, dpr: 3 },
+  { name: "ipad-11", width: 834, height: 1194, dpr: 2 },
+  { name: "ipad-12-9", width: 1024, height: 1366, dpr: 2 },
+];
+
+// The dark ground (the manifest's background_color) with the mark centred, sized to the device
+// canvas — matches the app's dark default (`defaultTheme="dark"`). Splash can't react to the
+// in-app theme toggle any more than the Android manifest's static theme_color can (see
+// ThemeColorSync's doc comment).
+function splashSvg(width, height) {
+  const tileSize = Math.round(Math.min(width, height) * 0.16);
+  const x = Math.round((width - tileSize) / 2);
+  const y = Math.round((height - tileSize) / 2);
+  return Buffer.from(
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">` +
+      `<rect width="${width}" height="${height}" fill="${PALETTE.ground}"/>` +
+      `<svg x="${x}" y="${y}" width="${tileSize}" height="${tileSize}" viewBox="0 0 64 64">` +
+      `${brandTile(64)}</svg>` +
+      `</svg>`,
+  );
+}
+
+const splashDir = join(iconsDir, "splash");
+await mkdir(splashDir, { recursive: true });
+
+await Promise.all(
+  SPLASH_DEVICES.flatMap(({ name, width, height, dpr }) => [
+    sharp(splashSvg(width * dpr, height * dpr))
+      .png()
+      .toFile(join(splashDir, `${name}-portrait.png`)),
+    sharp(splashSvg(height * dpr, width * dpr))
+      .png()
+      .toFile(join(splashDir, `${name}-landscape.png`)),
+  ]),
+);
+
+console.log("Generated iOS splash screens → public/icons/splash/");

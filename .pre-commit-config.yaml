@@ -1,0 +1,55 @@
+# 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+repos:
+  - repo: https://github.com/Yelp/detect-secrets
+    rev: v1.5.0
+    hooks:
+      - id: detect-secrets
+        args: ["--baseline", ".secrets.baseline"]
+
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v5.0.0
+    hooks:
+      - id: trailing-whitespace
+      - id: end-of-file-fixer
+      - id: check-yaml
+      - id: check-json
+      - id: check-merge-conflict
+
+  # File-size ratchet: no file over 1200 code lines may grow (.filelength-baseline.json).
+  - repo: https://github.com/s3ntin3l8/filelength
+    rev: v0.3.0
+    hooks:
+      - id: filelength
+
+  - repo: local
+    hooks:
+      - id: prettier
+        name: prettier
+        entry: npx --no-install pretty-quick --staged
+        language: system
+        stages: [pre-commit]
+
+  - repo: local
+    hooks:
+      - id: npm-lint
+        name: eslint
+        entry: npm run lint
+        language: system
+        pass_filenames: false
+        stages: [pre-commit]
+
+      - id: npm-typecheck
+        name: typecheck
+        entry: npm run typecheck
+        language: system
+        types: [ts, tsx]
+        pass_filenames: false
+        stages: [pre-push]
+
+      - id: npm-test
+        name: vitest (unit tests)
+        entry: npm run test
+        language: system
+        types: [ts, tsx, javascript, jsx]
+        pass_filenames: false
+        stages: [pre-push]

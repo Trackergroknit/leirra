@@ -1,0 +1,10 @@
+**/node_modules/
+**/dist/
+**/.next/
+**/.turbo/
+**/coverage/
+**/drizzle/
+**/package-lock.json
+.claude/
+.agents/
+CHANGELOG.md

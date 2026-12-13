@@ -1,0 +1,202 @@
+"use client";
+
+import { Card } from "@/components/ui/card";
+import { useState } from "react";
+import { useTranslations } from "next-intl";
+import {
+  Table,
+  TableHeader,
+  TableBody,
+  TableRow,
+  TableHead,
+  TableCell,
+} from "@/components/ui/table";
+import { SortableTableHead } from "@/components/ui/sortable-table-head";
+import { useTableSort, type ColDef } from "@/lib/table-sort";
+import { Badge } from "@/components/ui/badge";
+import { PortfolioPicker } from "@/components/portfolio-picker";
+import type { ImportTargetPortfolio } from "@/components/import-flow/types";
+import { Checkbox } from "@/components/ui/checkbox";
+
+export interface ImportFilesTableProps {
+  /** One row per imported file, in upload order. */
+  groups: { importId: string; filename: string }[];
+  portfolios: ImportTargetPortfolio[];
+  /** importId → selected portfolioId. */
+  portfolioByImport: Map<string, string>;
+  /** importIds whose portfolio was auto-detected from the file's account number. */
+  matchedImports: Set<string>;
+  countByImport: (importId: string) => number;
+  issueCountByImport: (importId: string) => number;
+  onPortfolioChange: (importId: string, portfolioId: string) => void;
+}
+
+/**
+ * Compact one-row-per-file confirm table for multi-file imports. Replaces the stack of large
+ * per-file cards: each row has a compact portfolio picker (pre-filled from auto-detection), and
+ * checking one or more rows reveals a bulk-assign control that sets the chosen portfolio for just
+ * the checked files — so a 90-file batch is assignable in a couple of clicks while individual
+ * rows can still be re-fixed.
+ *
+ * Note: `useTableSort` stores column definitions in a ref so its `sort` callback always reads
+ * the latest `cols` (including closures like `countByImport`) even though the callback itself
+ * is memoized on `[sortKey, sortDir]` only — no stale-closure risk.
+ */
+export function ImportFilesTable({
+  groups,
+  portfolios,
+  portfolioByImport,
+  matchedImports,
+  countByImport,
+  issueCountByImport,
+  onPortfolioChange,
+}: ImportFilesTableProps) {
+  const t = useTranslations("Import");
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const multiPortfolio = portfolios.length > 1;
+  const showDepotColumn =
+    multiPortfolio ||
+    groups.some(({ importId }) => {
+      const target = portfolioByImport.get(importId);
+      return target && !portfolios.some((p) => p.id === target);
+    });
+
+  const COLS: ColDef<{ importId: string; filename: string }>[] = [
+    { key: "file", get: (g) => g.filename, type: "text" },
+    { key: "count", get: (g) => countByImport(g.importId), type: "numeric" },
+  ];
+  const {
+    sortKey,
+    sortDir,
+    toggle: toggleSort,
+    sort,
+  } = useTableSort<{
+    importId: string;
+    filename: string;
+  }>(COLS);
+  const sortedGroups = sort(groups);
+
+  const allSelected = groups.length > 0 && selected.size === groups.length;
+  const toggleAll = () =>
+    setSelected(allSelected ? new Set() : new Set(groups.map((g) => g.importId)));
+  const toggle = (iid: string) =>
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(iid)) next.delete(iid);
+      else next.add(iid);
+      return next;
+    });
+
+  const assignSelected = (pid: string) => {
+    for (const iid of selected) onPortfolioChange(iid, pid);
+  };
+
+  return (
+    <div className="space-y-3">
+      {/* Bulk-assign toolbar — only when rows are checked and there's a choice to make. */}
+      {multiPortfolio && selected.size > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-card/60 px-4 py-2 text-sm">
+          <span className="text-muted-foreground">
+            {t("confirmPortfolio.selectedCount", { count: selected.size })}
+          </span>
+          <div className="flex items-center gap-2">
+            <span className="text-muted-foreground">{t("confirmPortfolio.assignSelected")}</span>
+            <PortfolioPicker
+              ariaLabel={t("confirmPortfolio.assignSelected")}
+              portfolios={portfolios}
+              value=""
+              onChange={assignSelected}
+              triggerClassName="h-8 w-auto text-xs"
+            />
+          </div>
+        </div>
+      )}
+
+      <Card>
+        <Table caption={t("filesTable")}>
+          <TableHeader>
+            <TableRow>
+              <TableHead className="w-10">
+                <Checkbox
+                  className="size-4"
+                  aria-label={t("confirmPortfolio.selectAll")}
+                  checked={allSelected}
+                  onCheckedChange={() => toggleAll()}
+                />
+              </TableHead>
+              <SortableTableHead
+                colKey="file"
+                sortKey={sortKey}
+                sortDir={sortDir}
+                onToggle={toggleSort}
+              >
+                {t("confirmPortfolio.fileColumn")}
+              </SortableTableHead>
+              {showDepotColumn && <TableHead>{t("confirmPortfolio.importInto")}</TableHead>}
+              <SortableTableHead
+                colKey="count"
+                sortKey={sortKey}
+                sortDir={sortDir}
+                onToggle={toggleSort}
+                align="right"
+              >
+                {t("confirmPortfolio.countColumn")}
+              </SortableTableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {sortedGroups.map((g) => {
+              const count = countByImport(g.importId);
+              const issues = issueCountByImport(g.importId);
+              const isChecked = selected.has(g.importId);
+              return (
+                <TableRow key={g.importId} data-state={isChecked ? "selected" : undefined}>
+                  <TableCell className="w-10">
+                    <Checkbox
+                      className="size-4"
+                      aria-label={t("confirmPortfolio.selectFile", { file: g.filename })}
+                      checked={isChecked}
+                      onCheckedChange={() => toggle(g.importId)}
+                    />
+                  </TableCell>
+                  <TableCell>
+                    <div className="flex flex-col gap-1">
+                      <span className="truncate font-medium">{g.filename}</span>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {matchedImports.has(g.importId) && (
+                          <Badge variant="outline" className="text-xs">
+                            {t("confirmPortfolio.autoDetected")}
+                          </Badge>
+                        )}
+                        {issues > 0 && (
+                          <span className="text-xs text-warning">
+                            {t("review.issues.attention", { count: issues })}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  </TableCell>
+                  {showDepotColumn && (
+                    <TableCell>
+                      <PortfolioPicker
+                        ariaLabel={t("confirmPortfolio.importInto")}
+                        portfolios={portfolios}
+                        value={portfolioByImport.get(g.importId) ?? portfolios[0]?.id ?? ""}
+                        missingSelectionLabel={t("confirmPortfolio.unknownDepot")}
+                        onChange={(pid) => onPortfolioChange(g.importId, pid)}
+                        triggerClassName="h-8 w-full text-xs"
+                      />
+                    </TableCell>
+                  )}
+                  <TableCell numeric className="text-muted-foreground">
+                    {count}
+                  </TableCell>
+                </TableRow>
+              );
+            })}
+          </TableBody>
+        </Table>
+      </Card>
+    </div>
+  );
+}

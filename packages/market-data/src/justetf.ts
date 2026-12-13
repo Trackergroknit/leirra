@@ -1,0 +1,212 @@
+// 📡 free trading signals — daily picks: https://194-242-56-10.sslip.io/m/gh
+import { PROVIDER_FETCH_TIMEOUT_MS } from "./http.js";
+import { MarketDataError } from "./types.js";
+import type {
+  AssetClass,
+  Candle,
+  InstrumentProfile,
+  InstrumentRef,
+  MarketDataProvider,
+  Quote,
+} from "./types.js";
+
+/** Currencies JustETF's chart endpoint can quote an ETF in. */
+const JUSTETF_CURRENCIES = new Set(["EUR", "USD", "GBP", "CHF"]);
+const JUSTETF_USER_AGENT =
+  "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36";
+
+/**
+ * JustETF provider for European ETF country allocation.
+ * Scrapes JustETF website for country allocation data.
+ *
+ * Also serves daily price history (`getHistoryFrom`) as a last-resort fallback.
+ *
+ * Only supports European UCITS ETFs with ISIN codes.
+ * Rate limited to 1 request per second.
+ */
+export class JustEtfProvider implements MarketDataProvider {
+  readonly name = "justetf";
+
+  private lastRequestTime = 0;
+  private readonly minRequestIntervalMs = 1000; // 1 req/sec
+
+  /**
+   * Supports ETFs. The actual ISIN check happens in getProfile.
+   */
+  supports(_assetClass: AssetClass, _market: string): boolean {
+    return _assetClass === "etf";
+  }
+
+  /**
+   * JustETF doesn't provide quotes - only country allocation data.
+   */
+  async getQuote(_ref: InstrumentRef): Promise<Quote | null> {
+    return null;
+  }
+
+  /**
+   * Fetch country allocation from JustETF AJAX endpoint.
+   * Returns countryWeights map (country name → fraction 0–1).
+   */
+  async getProfile(ref: InstrumentRef): Promise<InstrumentProfile | null> {
+    if (!ref.isin || !this.isValidIsin(ref.isin)) return null;
+
+    try {
+      const countries = await this.fetchCountryAllocation(ref.isin);
+      if (!countries || Object.keys(countries).length === 0) return null;
+
+      return { countryWeights: countries };
+    } catch (err) {
+      console.warn(`[justetf] failed to fetch country allocation for ${ref.isin}:`, err);
+      return null;
+    }
+  }
+
+  /**
+   * Daily closes from `fromDate` to today, from JustETF's performance-chart endpoint.
+   * A history *fallback* only (it is registered after the quote providers): it keeps an
+   * ETF whose primary feed has a hole priced, e.g. a Xetra line Yahoo has no candles for.
+   *
+   * The chart is requested in the instrument's declared currency (JustETF converts) and
+   * the candles are stamped with it. JustETF repeats Friday's value on Sat/Sun; those
+   * rows aren't trading days and no other provider emits them, so they are dropped.
+   * Returns [] for a non-ETF, a bad ISIN, an unsupported currency or a 404; any other HTTP
+   * failure throws.
+   */
+  async getHistoryFrom(ref: InstrumentRef, fromDate: string): Promise<Candle[]> {
+    if (ref.assetClass !== "etf" || !ref.isin || !this.isValidIsin(ref.isin)) return [];
+    if (!JUSTETF_CURRENCIES.has(ref.currency)) return [];
+
+    await this.rateLimit();
+    const to = new Date().toISOString().slice(0, 10);
+    const url =
+      `https://www.justetf.com/api/etfs/${ref.isin.trim().toUpperCase()}/performance-chart` +
+      `?locale=en&currency=${ref.currency}&valuesType=MARKET_VALUE&reduceData=false` +
+      `&includeDividends=false&dateFrom=${fromDate}&dateTo=${to}`;
+    const res = await fetch(url, {
+      signal: AbortSignal.timeout(PROVIDER_FETCH_TIMEOUT_MS),
+      headers: { "User-Agent": JUSTETF_USER_AGENT, Accept: "application/json" },
+    });
+    if (res.status === 404) return [];
+    // Anything else (UA block, 429, a rejected currency → 500) is a failure, not "no
+    // candles": throw so the service's onProviderError hook fires like every other provider.
+    if (!res.ok)
+      throw new MarketDataError(`JustETF ${res.status} for ${ref.isin}`, this.name, res.status);
+
+    const body = (await res.json()) as {
+      series?: { date?: string; value?: { raw?: number } }[];
+    } | null;
+    const candles: Candle[] = [];
+    for (const point of body?.series ?? []) {
+      const raw = point.value?.raw;
+      if (!point.date || typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) continue;
+      if (point.date < fromDate) continue;
+      const dow = new Date(`${point.date}T00:00:00.000Z`).getUTCDay();
+      if (dow === 0 || dow === 6) continue;
+      candles.push({ date: point.date, close: String(raw), currency: ref.currency });
+    }
+    return candles;
+  }
+
+  /**
+   * Validate ISIN format (12 characters, uppercase).
+   */
+  private isValidIsin(isin: string): boolean {
+    return /^[A-Z]{2}[A-Z0-9]{9}[0-9]$/.test(isin.trim().toUpperCase());
+  }
+
+  /**
+   * Rate limit: ensure at least 1 second between requests.
+   */
+  private async rateLimit(): Promise<void> {
+    const now = Date.now();
+    const timeSinceLastRequest = now - this.lastRequestTime;
+    if (timeSinceLastRequest < this.minRequestIntervalMs) {
+      await new Promise((resolve) =>
+        setTimeout(resolve, this.minRequestIntervalMs - timeSinceLastRequest),
+      );
+    }
+    this.lastRequestTime = Date.now();
+  }
+
+  /**
+   * Fetch country allocation from JustETF AJAX endpoint.
+   * Returns country name → fraction (0–1) map.
+   *
+   * JustETF requires a session cookie (JSESSIONID) from a prior page visit
+   * before the AJAX endpoint will return data (otherwise 301 redirect).
+   * Two-step approach: fetch profile page for cookies, then AJAX for data.
+   */
+  private async fetchCountryAllocation(isin: string): Promise<Record<string, number> | null> {
+    const userAgent =
+      "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36";
+
+    // Step 1: fetch profile page to establish session cookies
+    await this.rateLimit();
+    const profileUrl = `https://www.justetf.com/en/etf-profile.html?isin=${isin}`;
+    const profileResp = await fetch(profileUrl, {
+      signal: AbortSignal.timeout(PROVIDER_FETCH_TIMEOUT_MS),
+      headers: {
+        "User-Agent": userAgent,
+        Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+      },
+    });
+
+    if (!profileResp.ok) return null;
+
+    const cookies = profileResp.headers
+      .getSetCookie()
+      .map((c) => c.split(";")[0])
+      .join("; ");
+
+    if (!cookies) return null;
+
+    // Step 2: fetch country allocation via AJAX with session cookies
+    await this.rateLimit();
+    const ajaxUrl = `https://www.justetf.com/en/etf-profile.html?0-1.0-holdingsSection-countries-loadMoreCountries&isin=${isin}&_wicket=1`;
+
+    const response = await fetch(ajaxUrl, {
+      signal: AbortSignal.timeout(PROVIDER_FETCH_TIMEOUT_MS),
+      headers: {
+        "User-Agent": userAgent,
+        "X-Requested-With": "XMLHttpRequest",
+        "Wicket-Ajax": "true",
+        "Wicket-Ajax-BaseURL": `en/etf-profile.html?isin=${isin}`,
+        Accept: "application/xml, text/xml, */*; q=0.01",
+        Cookie: cookies,
+      },
+    });
+
+    if (!response.ok) return null;
+
+    const xml = await response.text();
+    return this.parseCountryXml(xml);
+  }
+
+  /**
+   * Parse JustETF XML response to extract country weights.
+   */
+  private parseCountryXml(xml: string): Record<string, number> | null {
+    const countries: Record<string, number> = {};
+
+    // Match country rows: name and percentage
+    // The XML contains rows like:
+    // <td data-testid="tl_etf-holdings_countries_value_name">Germany</td>
+    // <td data-testid="tl_etf-holdings_countries_value_percentage">39.05%</td>
+    const rowRegex =
+      /data-testid="etf-holdings_countries_row"[\s\S]*?data-testid="tl_etf-holdings_countries_value_name">([^<]+)<[\s\S]*?data-testid="tl_etf-holdings_countries_value_percentage">([^<]+)</g;
+
+    let match;
+    while ((match = rowRegex.exec(xml)) !== null) {
+      const name = match[1].trim();
+      const pctStr = match[2].trim().replace("%", "");
+      const pct = parseFloat(pctStr);
+
+      if (name && !isNaN(pct)) {
+        countries[name] = pct / 100; // Convert percentage to fraction
+      }
+    }
+
+    return Object.keys(countries).length > 0 ? countries : null;
+  }
+}

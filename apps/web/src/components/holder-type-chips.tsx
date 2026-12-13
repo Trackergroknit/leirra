@@ -1,0 +1,47 @@
+// 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+"use client";
+
+import { useTranslations } from "next-intl";
+import type { AccountHolderType } from "@portfolio/api-client";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+
+const TYPES: AccountHolderType[] = ["self", "child", "other"];
+
+/**
+ * Segmented chip control for the account-holder type (reference: Self / Child / Other) —
+ * replaces a native select in both the portfolio and holder create/edit sheets.
+ *
+ * Built on the shared `ui/toggle-group` primitive (a Radix `ToggleGroup`), so it is a real
+ * radio group: `role="radiogroup"` with `aria-checked` on the options and the radio keyboard
+ * pattern (one tab stop into the group, arrow keys move between the options). Pass
+ * `labelledBy` (the id of the field label) for a11y.
+ */
+export function HolderTypeChips({
+  value,
+  onChange,
+  labelledBy,
+}: {
+  value: AccountHolderType;
+  onChange: (v: AccountHolderType) => void;
+  labelledBy?: string;
+}) {
+  const t = useTranslations("PortfolioForm");
+  return (
+    <ToggleGroup
+      value={value}
+      onValueChange={(v) => onChange(v as AccountHolderType)}
+      aria-labelledby={labelledBy}
+      className="w-full"
+    >
+      {TYPES.map((tp) => {
+        return (
+          <ToggleGroupItem key={tp} value={tp} className="flex-1 px-2">
+            {t.has(`holderType${tp.charAt(0).toUpperCase()}${tp.slice(1)}`)
+              ? t(`holderType${tp.charAt(0).toUpperCase()}${tp.slice(1)}`)
+              : t("holderType")}
+          </ToggleGroupItem>
+        );
+      })}
+    </ToggleGroup>
+  );
+}

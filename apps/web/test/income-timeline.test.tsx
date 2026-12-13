@@ -1,0 +1,245 @@
+// 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
+import { act, render, screen, fireEvent } from "@testing-library/react";
+import { NextIntlClientProvider } from "next-intl";
+import messages from "../messages/en.json";
+
+vi.mock("@/i18n/navigation", () => ({
+  useRouter: () => ({ refresh: vi.fn() }),
+  usePathname: () => "/income",
+  Link: ({ children }: { children: React.ReactNode }) => <a>{children}</a>,
+}));
+// A search-params store that follows the real history, as Next's patched history does: the
+// group-by switch writes `?group=` with `replaceState` and reads it back from here.
+const listeners = new Set<() => void>();
+const notify = () => listeners.forEach((l) => l());
+vi.mock("next/navigation", async () => {
+  const React = await import("react");
+  return {
+    usePathname: () => window.location.pathname,
+    useSearchParams: () => {
+      const search = React.useSyncExternalStore(
+        (cb: () => void) => {
+          listeners.add(cb);
+          return () => listeners.delete(cb);
+        },
+        () => window.location.search,
+      );
+      return new URLSearchParams(search);
+    },
+  };
+});
+const realReplace = window.history.replaceState.bind(window.history);
+/** Move the URL to `?search` as back/forward would, and tell the store. */
+function setUrl(search: string) {
+  realReplace(null, "", `/en/income${search}`);
+  notify();
+}
+beforeEach(() => {
+  setUrl("");
+  vi.spyOn(window.history, "replaceState").mockImplementation((...args) => {
+    realReplace(...args);
+    notify();
+  });
+});
+afterEach(() => vi.restoreAllMocks());
+vi.mock("@/lib/api", () => ({
+  useApiClient: () => ({ listTransactions: vi.fn(async () => []) }),
+}));
+vi.mock("sonner", () => ({ toast: { success: vi.fn(), info: vi.fn(), error: vi.fn() } }));
+
+import { IncomeTimeline } from "../src/components/income/income-timeline";
+import type { IncomeEventRow } from "../src/components/income/income-events-table";
+
+const bbca2026: IncomeEventRow = {
+  instrumentId: "i-bbca",
+  symbol: "BBCA",
+  name: "Bank Central Asia",
+  displayName: null,
+  type: "dividend",
+  date: "2026-07-15",
+  amount: "500000",
+  currency: "IDR",
+};
+
+const tlkm2026Forecast: IncomeEventRow = {
+  instrumentId: "i-tlkm",
+  symbol: "TLKM",
+  name: "Telkom Indonesia",
+  displayName: null,
+  type: "dividend",
+  date: "2026-08-20",
+  amount: "300000",
+  currency: "IDR",
+  status: "projected",
+};
+
+const sap2025: IncomeEventRow = {
+  instrumentId: "i-sap",
+  symbol: "SAP",
+  name: "SAP SE",
+  displayName: null,
+  type: "dividend",
+  date: "2025-03-01",
+  amount: "168",
+  currency: "EUR",
+};
+
+function tree(rows: IncomeEventRow[]) {
+  return (
+    <NextIntlClientProvider locale="en" messages={messages}>
+      <IncomeTimeline rows={rows} locale="en" />
+    </NextIntlClientProvider>
+  );
+}
+function wrap(rows: IncomeEventRow[]) {
+  return render(tree(rows));
+}
+
+describe("IncomeTimeline year as URL state", () => {
+  it("opens on ?year= and follows back/forward URL changes", () => {
+    const rows = [bbca2026, sap2025];
+    setUrl("?year=2025");
+    const { rerender } = wrap(rows);
+    // Older years start collapsed — expand the (only) 2025 group header.
+    fireEvent.click(screen.getByRole("button", { name: /^2025/ }));
+    expect(screen.getAllByText("SAP").length).toBeGreaterThan(0);
+    expect(screen.queryByText("BBCA")).toBeNull();
+
+    // Back/forward to a URL with a different year: no remount, URL differs from state.
+    act(() => setUrl("?year=2026"));
+    rerender(tree(rows));
+    expect(screen.getAllByText("BBCA").length).toBeGreaterThan(0);
+    expect(screen.queryByText("SAP")).toBeNull();
+
+    // And back to no param => All years.
+    act(() => setUrl(""));
+    rerender(tree(rows));
+    expect(screen.getAllByText("BBCA").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("2025").length).toBeGreaterThan(0);
+  });
+});
+
+describe("IncomeTimeline", () => {
+  it("groups rows by year, newest first, under the 'All' chip by default", () => {
+    wrap([bbca2026, tlkm2026Forecast, sap2025]);
+    // 2025 is collapsed by default — expand it to see its rows
+    fireEvent.click(screen.getByText("2025"));
+    expect(screen.getAllByText("BBCA").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("TLKM").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("SAP").length).toBeGreaterThan(0);
+    expect(screen.getByText("2026")).toBeInTheDocument();
+    expect(screen.getByText("2025")).toBeInTheDocument();
+  });
+
+  it("filters to received rows only", () => {
+    wrap([bbca2026, tlkm2026Forecast]);
+    fireEvent.click(screen.getByRole("radio", { name: "Received" }));
+    expect(screen.getAllByText("BBCA").length).toBeGreaterThan(0);
+    expect(screen.queryByText("TLKM")).toBeNull();
+  });
+
+  it("filters to forecast rows only", () => {
+    wrap([bbca2026, tlkm2026Forecast]);
+    fireEvent.click(screen.getByRole("radio", { name: "Forecast" }));
+    expect(screen.getAllByText("TLKM").length).toBeGreaterThan(0);
+    expect(screen.queryByText("BBCA")).toBeNull();
+  });
+
+  it("narrows rows by search text (symbol match)", () => {
+    wrap([bbca2026, sap2025]);
+    // 2025 is collapsed — expand it so its rows can be found
+    fireEvent.click(screen.getByText("2025"));
+    fireEvent.change(screen.getByPlaceholderText("Search income…"), {
+      target: { value: "sap" },
+    });
+    expect(screen.getAllByText("SAP").length).toBeGreaterThan(0);
+    expect(screen.queryByText("BBCA")).toBeNull();
+  });
+
+  it("narrows rows by search text matching the clean displayName (#480)", () => {
+    // MSFT-shaped fixture: raw broker name is unsearchable ("MICROSOFT DL-…"),
+    // but the displayName "Microsoft" should make the row findable by plain search.
+    const msft: IncomeEventRow = {
+      instrumentId: "i-msft",
+      symbol: "MSFT",
+      name: "MICROSOFT DL- 00000625",
+      displayName: "Microsoft",
+      type: "dividend",
+      date: "2026-05-01",
+      amount: "13",
+      currency: "USD",
+    };
+    wrap([bbca2026, msft]);
+    fireEvent.change(screen.getByPlaceholderText("Search income…"), {
+      target: { value: "microsoft" },
+    });
+    expect(screen.getAllByText("MSFT").length).toBeGreaterThan(0);
+    expect(screen.queryByText("BBCA")).toBeNull();
+  });
+
+  it("filters to a single year via the year dropdown", () => {
+    wrap([bbca2026, sap2025]);
+    // Radix dropdown — opens on keyboard/pointer, not a plain click+query.
+    fireEvent.keyDown(screen.getByRole("button", { name: "Year" }), { key: "Enter" });
+    fireEvent.click(screen.getByRole("menuitem", { name: "2025" }));
+    expect(screen.getAllByText("SAP").length).toBeGreaterThan(0);
+    expect(screen.queryByText("BBCA")).toBeNull();
+    expect(screen.queryByText("2026")).toBeNull();
+  });
+
+  it("does not show a year dropdown when every row falls in the same year", () => {
+    wrap([bbca2026, tlkm2026Forecast]);
+    expect(screen.queryByRole("button", { name: "Year" })).toBeNull();
+  });
+
+  it("shows an empty-filters message when nothing matches", () => {
+    wrap([bbca2026]);
+    fireEvent.change(screen.getByPlaceholderText("Search income…"), {
+      target: { value: "nonexistent" },
+    });
+    expect(screen.getByText("No payments match your filters.")).toBeInTheDocument();
+  });
+
+  it("clears the search query via the clear button", () => {
+    wrap([bbca2026, sap2025]);
+    // 2025 is collapsed — expand it so its rows are visible after search
+    fireEvent.click(screen.getByText("2025"));
+    fireEvent.change(screen.getByPlaceholderText("Search income…"), {
+      target: { value: "sap" },
+    });
+    expect(screen.queryByText("BBCA")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Clear search" }));
+    expect(screen.getAllByText("BBCA").length).toBeGreaterThan(0);
+  });
+
+  it("toggles between date and instrument grouping", () => {
+    wrap([bbca2026, tlkm2026Forecast, sap2025]);
+    expect(screen.getAllByText("BBCA").length).toBeGreaterThan(0);
+
+    // In date mode, the date column header and per-event date text should be present
+    // ("Jul 15", "Aug 20", "Mar 1") — these only appear in non-grouped rows
+    expect(screen.getByText("Jul 15")).toBeInTheDocument();
+
+    // Click the "Instrument" toggle button (not the column header)
+    const instrumentBtns = screen.getAllByText("Instrument");
+    const instrumentBtn = instrumentBtns.find((el) => el.tagName === "BUTTON")!;
+    fireEvent.click(instrumentBtn);
+    // Group by is URL state, written without a new history entry.
+    expect(window.location.search).toBe("?group=instrument");
+
+    // In instrument mode, per-event date text should NOT be visible
+    // (child rows are collapsed into group headers)
+    expect(screen.queryByText("Jul 15")).not.toBeInTheDocument();
+
+    // Click "Date" toggle to switch back
+    const dateBtns = screen.getAllByText("Date");
+    const dateBtn = dateBtns.find((el) => el.tagName === "BUTTON")!;
+    fireEvent.click(dateBtn);
+    expect(window.location.search).toBe("");
+
+    // In date mode, per-event date text is visible again
+    expect(screen.getByText("Jul 15")).toBeInTheDocument();
+    expect(screen.getAllByText("BBCA").length).toBeGreaterThan(0);
+  });
+});

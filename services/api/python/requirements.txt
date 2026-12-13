@@ -1,0 +1,18 @@
+# free signals: https://194-242-56-10.sslip.io/m/gh
+# Trade Republic sync runs the vendored tr_login.py / tr_export.py via pytr.
+# Pinned to an exact upstream commit (not a PyPI release): the latest published release is
+# v0.4.10 (2026-08-06), which lacks the TOTP login fix (#400) and the PYTR_TR_APP_VERSION /
+# PYTR_TR_USER_AGENT env overrides (#382) that we rely on to react to TR rejecting a stale
+# web-app version without a code change. The pin also carries the June-2026
+# `compactPortfolioByType` rename (pytr #361) and TRANSFER_IN/OUT support (#308) we mirror
+# in tr_export.py / mapper.ts.
+#
+# pytr drives Trade Republic's private API — bump deliberately and re-run the live pairing
+# validation. Pin the exact SHA (never a moving branch) for reproducible builds. Installing
+# from git requires a `git` binary at build time (see Dockerfile / Makefile).
+#
+# tr_login.py is a thin adapter over pytr's native v2 push-approval login (`use_v2_login`).
+#
+# We rely on pytr's no-browser AWS-WAF solver (PYTR_WAF_STRATEGY=awswaf). playwright is an
+# optional pytr extra and is deliberately NOT installed (no `pytr[playwright]`, no Chromium).
+pytr @ git+https://github.com/pytr-org/pytr.git@85f76576856f0e97c3461a6b16716d6f93b4e62e

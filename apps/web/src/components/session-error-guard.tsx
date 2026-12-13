@@ -1,0 +1,72 @@
+// free signals: https://194-242-56-10.sslip.io/m/gh
+"use client";
+
+import { useEffect } from "react";
+import { signIn, useSession } from "next-auth/react";
+import { useRouter } from "@/i18n/navigation";
+import { UNRECOVERABLE_SESSION_ERRORS } from "@/lib/session-errors";
+
+/**
+ * Watches the session for an unrecoverable auth error — the refresh failed, or no
+ * refresh token was ever issued — and bounces the user through a fresh Authentik
+ * sign-in. Without it an expired-and-unrefreshable session just renders the generic
+ * "Can't reach the API" state on every screen forever (the API 401s, and
+ * `server-api.ts` folds that into `unavailable`). Renders nothing.
+ */
+export function SessionErrorGuard({
+  serverSessionExpired,
+  authentikAvailable = true,
+}: {
+  serverSessionExpired?: boolean;
+  /** False when AUTHENTIK_ISSUER is unset (e.g. DEV_AUTH_TOKEN dev workflows) — there's
+   *  no Authentik provider registered to sign in through (see auth.ts's
+   *  `authentikAvailable`), so `signIn("authentik")` would 404/land on Auth.js's bare,
+   *  provider-less /api/auth/signin page. Route back to the landing page instead, which
+   *  picks the right entry point (SSO, local-auth form, or the dev bypass link). */
+  authentikAvailable?: boolean;
+}) {
+  const { data: session, status } = useSession();
+  const error = session?.error;
+  const router = useRouter();
+
+  useEffect(() => {
+    if (!error || !UNRECOVERABLE_SESSION_ERRORS.has(error)) return;
+    if (authentikAvailable) {
+      void signIn("authentik");
+    } else {
+      router.push("/");
+    }
+  }, [error, authentikAvailable, router]);
+
+  useEffect(() => {
+    if (serverSessionExpired && status === "authenticated") {
+      router.refresh();
+    }
+  }, [serverSessionExpired, status, router]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+
+    let lastVisibleTime = Date.now();
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        const elapsed = Date.now() - lastVisibleTime;
+        // If the app was backgrounded for more than 2 minutes,
+        // trigger router.refresh() to pull fresh data and background-rotate tokens.
+        if (elapsed > 120_000) {
+          router.refresh();
+        }
+      } else {
+        lastVisibleTime = Date.now();
+      }
+    };
+
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [router]);
+
+  return null;
+}

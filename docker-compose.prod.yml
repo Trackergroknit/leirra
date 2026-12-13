@@ -1,0 +1,218 @@
+# free signals: https://194-242-56-10.sslip.io/m/gh
+# Production deployment, host-agnostic: Supabase Cloud for both Postgres and object
+# storage (no postgres/minio services — see docker-compose.yml for the local-dev-parity
+# stack that has them) and Authentik OIDC.
+#
+# INGRESS IS NOT DEFINED HERE. How `web` is reached (Traefik labels, the external `proxy`
+# network, cert resolver, hostnames) is per-host, so it lives in a gitignored
+# `docker-compose.prod.override.yml` that the Makefile layers on top. Start from
+# `docker-compose.prod.override.example.yml` (a Traefik setup, see docker-compose.traefik.yml
+# for the reference Traefik config it should match). Without an override `web` is
+# unreachable from outside the `backend` network.
+#
+# Out of the box `api` has no ingress either — only `web` is publicly routed. The browser
+# reaches the API exclusively through web's same-origin proxy
+# (apps/web/src/app/api/backend/[...path]/route.ts); RSC reads call the API directly,
+# server-to-server, over the internal `backend` network. This is the security-hardening
+# plan's Part B payoff: the Fastify API needs no public ingress at all. The one opt-in
+# exception is the MCP endpoint (`/mcp`), documented in the example override and docs/mcp.md.
+#
+# HARD DEPENDENCY: this compose file assumes Part B (the same-origin proxy) is already
+# merged and live-verified. Deploying it before that lands leaves the browser with no path
+# to the API — RSC pages would still render, but every client-side fetch would fail.
+#
+# Usage:
+#   cp .env.example .env.prod              # fill in Supabase / Authentik / provider secrets
+#   cp docker-compose.prod.override.example.yml docker-compose.prod.override.yml   # then adapt
+#   docker network inspect proxy >/dev/null 2>&1 || docker network create proxy   # if the override uses it
+#   make prod
+# (the Makefile adds `-f docker-compose.prod.yml -f docker-compose.prod.override.yml
+# --env-file .env.prod`; type those flags yourself if you run `docker compose` directly)
+#
+# Both `api` and `web` are pulled from GHCR rather than built on the deploy host.
+# The repo's CI publishes them on every push to `main` (tags: `edge`, `sha-<shortsha>`)
+# and on Release Please releases (tags: `<version>`, `<major>.<minor>`, `latest`).
+# Pick the tag with IMAGE_TAG in `.env.prod` — default is `edge`. To test an unmerged
+# change on the host without pushing to main, use `make prod-build` (override that
+# re-adds the local `build:` blocks for both services — see docker-compose.prod.build.yml).
+#
+# CAUTION on `edge`: the API applies migrations at container startup, so any merge to
+# `main` mutates prod's schema on the next `make prod`. Rolling back to an older `sha-`
+# tag does NOT roll back the migration — pin IMAGE_TAG to a release tag (`latest`,
+# `0.1.8`) if you want release-cadence deploys instead of every-commit deploys.
+#
+# CAUTION on atomicity: `api` and `web` are published by two independent CI jobs
+# (build-docker / build-docker-web). If one fails, `edge` advances for one image and not
+# the other, and the next `make prod` deploys a skewed pair — e.g. a web bundle built
+# against an API commit from a different point in time. Pin IMAGE_TAG to a `sha-<shortsha>`
+# common to both images if you need them in lockstep.
+#
+# Secrets are declared explicitly per service via `${VAR}` substitution from .env.prod
+# (which docker compose loads for variable substitution only), not a blanket `env_file:`
+# shared by both containers — `web` has no business holding DB_ENCRYPTION_KEY/
+# STORAGE_SECRET_KEY/provider API keys, and `api` has no business holding AUTH_SECRET/
+# AUTHENTIK_CLIENT_SECRET.
+#
+# DB_ENCRYPTION_KEY/STORAGE_SECRET_KEY are passed as plain `${VAR}` substitution from
+# .env.prod, same as the rest of this file — never committed, since .env.prod is
+# gitignored. services/api/src/plugins/env.ts also supports routing either one through a
+# `*_FILE` path (Docker/Swarm secret indirection) if this compose file is ever adapted for
+# a Swarm-managed host — not used here, since Swarm's `external: true` secrets don't apply
+# to a plain `docker compose` (non-Swarm) host like this one.
+#
+# Explicit project name, pinned to the value compose already derives from this
+# directory. Without it, docker-compose.yml (the dev stack) resolves to the same
+# project when run from the same checkout, so `docker compose ps`/`down` in the repo
+# root can see and touch these containers, and `docker compose --profile full up`
+# there recreates the `api` container with dev config. DO NOT change this string —
+# it must keep matching the running containers' existing project label
+# ("pocket-portfolio-tracker") or compose will treat them as a different project and
+# try to recreate the stack (with fresh, empty volumes) instead of adopting it. It also
+# makes `make prod` safe to run from a `.worktrees/<slug>` checkout, which would
+# otherwise get its own directory-derived project name and spin up a second parallel
+# stack (duplicate Traefik router, same WEB_HOST).
+name: pocket-portfolio-tracker
+
+services:
+  api:
+    # Pulled from GHCR — built & published by `.github/workflows/ci-cd.yml`'s
+    # `build-docker` job on every push to main, and on Release Please releases.
+    # Override IMAGE_TAG in .env.prod to pin to a release (`latest`, `0.1.8`) or a
+    # specific sha (`sha-<shortsha>`). `pull_policy: always` means a bare
+    # `docker compose up -d` always picks up the latest matching tag — important
+    # for `edge`, less so for semver pins but harmless.
+    image: ghcr.io/s3ntin3l8/pocket-portfolio-tracker:${IMAGE_TAG:-edge}
+    pull_policy: always
+    restart: unless-stopped
+    networks:
+      - backend
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: ${DATABASE_URL}
+      DB_ENCRYPTION_KEY: ${DB_ENCRYPTION_KEY}
+      # Web Push (optional; all three unset = notifications off). See docs/notifications.md.
+      VAPID_PUBLIC_KEY: ${VAPID_PUBLIC_KEY:-}
+      VAPID_PRIVATE_KEY: ${VAPID_PRIVATE_KEY:-}
+      VAPID_SUBJECT: ${VAPID_SUBJECT:-}
+      AUTHENTIK_ISSUER: ${AUTHENTIK_ISSUER}
+      AUTHENTIK_AUDIENCE: ${AUTHENTIK_AUDIENCE}
+      AUTHENTIK_ADMIN_GROUP: ${AUTHENTIK_ADMIN_GROUP}
+      # Alternative to Authentik (or alongside it) — see .env.example. Previously dropped
+      # here entirely, which made local password auth impossible to enable in this stack.
+      AUTH_LOCAL_SECRET: ${AUTH_LOCAL_SECRET:-}
+      # No CORS_ORIGIN: after Part B the browser never calls the API directly — deny all
+      # cross-origin by default. Only set this if the API is ever also exposed publicly
+      # (see the plan's "Also expose the API publicly" alternative, not used here).
+      # The API sits behind `web`'s proxy, not directly behind Traefik — trust `web` (the
+      # `backend` network's pinned subnet below) as the sole forwarder, not Traefik's IP.
+      TRUSTED_PROXY_CIDRS: ${API_TRUSTED_PROXY_CIDRS:-172.28.0.0/24}
+      STORAGE_ENDPOINT: ${STORAGE_ENDPOINT}
+      STORAGE_REGION: ${STORAGE_REGION}
+      STORAGE_BUCKET: ${STORAGE_BUCKET}
+      STORAGE_ACCESS_KEY: ${STORAGE_ACCESS_KEY}
+      STORAGE_SECRET_KEY: ${STORAGE_SECRET_KEY}
+      STORAGE_FORCE_PATH_STYLE: ${STORAGE_FORCE_PATH_STYLE:-true}
+      STORAGE_SIGNED_URL_TTL: ${STORAGE_SIGNED_URL_TTL:-3600}
+      # Screenshot parsing (pick whichever provider(s) you've configured — see .env.example).
+      SCREENSHOT_PARSER: ${SCREENSHOT_PARSER:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      ANTHROPIC_VISION_MODEL: ${ANTHROPIC_VISION_MODEL:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_VISION_MODEL: ${GEMINI_VISION_MODEL:-}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      OPENROUTER_VISION_MODEL: ${OPENROUTER_VISION_MODEL:-}
+      # In-app assistant (chat): which provider/model answers. The admin UI (Admin > Assistant
+      # providers) overrides these; empty = unset. Credentials are the vision providers' above.
+      CHAT_PROVIDER: ${CHAT_PROVIDER:-}
+      ANTHROPIC_CHAT_MODEL: ${ANTHROPIC_CHAT_MODEL:-}
+      ANTHROPIC_CHAT_EFFORT: ${ANTHROPIC_CHAT_EFFORT:-}
+      GEMINI_CHAT_MODEL: ${GEMINI_CHAT_MODEL:-}
+      OPENROUTER_CHAT_MODEL: ${OPENROUTER_CHAT_MODEL:-}
+      OPENROUTER_ALLOW_DATA_COLLECTION: ${OPENROUTER_ALLOW_DATA_COLLECTION:-}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-}
+      OLLAMA_CHAT_MODEL: ${OLLAMA_CHAT_MODEL:-}
+      # Any OpenAI-compatible server (LM Studio, vLLM, ...): never auto-selected, see docs/assistant.md.
+      OPENAI_COMPAT_BASE_URL: ${OPENAI_COMPAT_BASE_URL:-}
+      OPENAI_COMPAT_API_KEY: ${OPENAI_COMPAT_API_KEY:-}
+      OPENAI_COMPAT_VISION_MODEL: ${OPENAI_COMPAT_VISION_MODEL:-}
+      OPENAI_COMPAT_CHAT_MODEL: ${OPENAI_COMPAT_CHAT_MODEL:-}
+      ASSISTANT_RATE_LIMIT_MAX: ${ASSISTANT_RATE_LIMIT_MAX:-30}
+      # Public web origin, so AI clients that propose transactions get an absolute review link.
+      PUBLIC_WEB_URL: ${PUBLIC_WEB_URL:-}
+      # OAuth for AI connectors (claude.ai / mobile -> /mcp), optional — see docs/mcp.md.
+      AUTHENTIK_MCP_AUDIENCE: ${AUTHENTIK_MCP_AUDIENCE:-}
+      AUTHENTIK_MCP_ISSUER: ${AUTHENTIK_MCP_ISSUER:-}
+      PUBLIC_API_URL: ${PUBLIC_API_URL:-}
+      MCP_WRITE_SCOPE: ${MCP_WRITE_SCOPE:-pocket:write}
+      # Market data providers (all optional — see .env.example for what each unlocks).
+      ITICK_API_KEY: ${ITICK_API_KEY:-}
+      TWELVEDATA_API_KEY: ${TWELVEDATA_API_KEY:-}
+      GOLDAPI_KEY: ${GOLDAPI_KEY:-}
+      OPENFIGI_API_KEY: ${OPENFIGI_API_KEY:-}
+      EODHD_API_KEY: ${EODHD_API_KEY:-}
+      COINGECKO_API_KEY: ${COINGECKO_API_KEY:-}
+      # Trade Republic sync — the venv is baked into the image (see root Dockerfile).
+      PYTR_PYTHON_BIN: /opt/pytr-venv/bin/python
+      # Optional overrides for when Trade Republic rejects pytr's built-in web-client values
+      # (empty = pytr's default); see docs/trade_republic.md.
+      PYTR_TR_APP_VERSION: ${PYTR_TR_APP_VERSION:-}
+      PYTR_TR_PLATFORM: ${PYTR_TR_PLATFORM:-}
+      PYTR_TR_USER_AGENT: ${PYTR_TR_USER_AGENT:-}
+      # Opt-in rotating file logs inside the container; unset by default (journald/
+      # CloudWatch already capture container stdout in most setups) — see LOG_DIR in
+      # .env.example / services/api/src/app.ts's resolveLogDestination().
+      LOG_DIR: ${LOG_DIR:-}
+    volumes:
+      - apilogs:/app/logs
+
+  web:
+    # Pulled from GHCR — built & published by `.github/workflows/ci-cd.yml`'s
+    # `build-docker-web` job. `NEXT_PUBLIC_LOGODEV_TOKEN` (logo.dev publishable key,
+    # baked into the client bundle by Next.js at build time) is supplied as a build
+    # arg in CI from the repo's `NEXT_PUBLIC_LOGODEV_TOKEN` Actions variable — it is
+    # intentionally NOT read here at runtime. Set the variable in repo settings if
+    # the web image's logo lookups fall back to monograms (instrument-logo.tsx).
+    image: ghcr.io/s3ntin3l8/pocket-portfolio-tracker-web:${IMAGE_TAG:-edge}
+    pull_policy: always
+    restart: unless-stopped
+    networks:
+      - backend
+    environment:
+      NODE_ENV: production
+      # Internal-only — resolved server-side per request, never sent to the browser.
+      API_URL: http://api:3000
+      AUTHENTIK_ISSUER: ${AUTHENTIK_ISSUER}
+      AUTHENTIK_CLIENT_ID: ${AUTHENTIK_CLIENT_ID}
+      AUTHENTIK_CLIENT_SECRET: ${AUTHENTIK_CLIENT_SECRET}
+      AUTH_SECRET: ${AUTH_SECRET}
+      AUTH_URL: ${AUTH_URL}
+      # Must match `api`'s AUTH_LOCAL_SECRET above — enables the Credentials provider
+      # (see auth.ts) and the Landing email/password form.
+      AUTH_LOCAL_SECRET: ${AUTH_LOCAL_SECRET:-}
+      WEB_ALLOWED_HOSTS: ${WEB_ALLOWED_HOSTS}
+
+networks:
+  # Dedicated internal network between `api` and `web` only — `api` is not on any ingress
+  # network unless the host override opts it in (MCP).
+  # NOT `internal: true`: the API needs real outbound egress (Supabase, Authentik JWKS,
+  # market-data providers, LLM vision APIs); a plain user-defined bridge already gets NAT'd
+  # internet access without that flag, and `internal: true` would block it entirely.
+  # Subnet is pinned via `ipam` rather than left to Docker's auto-assignment — an
+  # auto-assigned subnet can drift across recreation, which would silently break the
+  # TRUSTED_PROXY_CIDRS match above. If you change this subnet, update
+  # API_TRUSTED_PROXY_CIDRS (or the default above) to match.
+  # enable_ipv6 + the ULA subnet below give containers real IPv6 (NAT66) egress — needed
+  # for Supabase's IPv6-only direct-connection DATABASE_URL (see .env.prod). Requires the
+  # Docker host to have net.ipv6.conf.all.forwarding=1 and "ip6tables": true in
+  # /etc/docker/daemon.json (daemon restart required); without those, containers get an
+  # IPv6 address but packets never get masqueraded out and egress still fails.
+  backend:
+    driver: bridge
+    enable_ipv6: true
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24
+        - subnet: fd00:172:28::/64
+
+volumes:
+  apilogs:

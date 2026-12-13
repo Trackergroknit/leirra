@@ -1,0 +1,90 @@
+// 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+"use client";
+
+import { useEffect, useState } from "react";
+import type { ApiClient, TrConnection } from "@portfolio/api-client";
+import { Spinner } from "@/components/ui/spinner";
+import { TrConnectFlow } from "@/components/tr-connect-flow";
+
+/**
+ * The "Connect Trade Republic" add-data card opens this dedicated sub-step (not the
+ * portfolio-edit dialog) — it reuses the real `TrConnectFlow` (same connecting/
+ * awaiting/connected states as everywhere else) against the portfolio just created in
+ * this flow, and calls `onConnected` once the connection actually completes.
+ */
+export function AddDataTrConnect({
+  api,
+  portfolioId,
+  cashCounted,
+  onConnected,
+  loadingLabel,
+  unavailableLabel,
+}: {
+  api: Pick<
+    ApiClient,
+    | "connectTr"
+    | "renewTr"
+    | "cancelTrPairing"
+    | "verifyTr"
+    | "syncTr"
+    | "disconnectTr"
+    | "getTrConnection"
+    | "reimportTr"
+    | "reprocessTrDocuments"
+  >;
+  portfolioId: string;
+  cashCounted: boolean;
+  onConnected: () => void;
+  loadingLabel: string;
+  unavailableLabel: string;
+}) {
+  const [connection, setConnection] = useState<TrConnection | null | false>(null);
+
+  useEffect(() => {
+    let active = true;
+    api
+      .getTrConnection()
+      .then((conn) => {
+        if (active) setConnection(conn);
+      })
+      .catch(() => {
+        if (active) setConnection(false);
+      });
+    return () => {
+      active = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- api is stable (memoized by useApiClient)
+  }, []);
+
+  async function handleChanged() {
+    try {
+      const conn = await api.getTrConnection();
+      setConnection(conn);
+      if (conn.status === "connected") onConnected();
+    } catch {
+      // Leave the last known state on screen — TrConnectFlow surfaces its own errors.
+    }
+  }
+
+  if (connection === null) {
+    return (
+      <div className="flex items-center gap-2 py-6">
+        <Spinner size="sm" />
+        <span className="text-body-sm font-medium text-text-2">{loadingLabel}</span>
+      </div>
+    );
+  }
+  if (connection === false) {
+    return <p className="text-body-sm font-medium text-text-2">{unavailableLabel}</p>;
+  }
+
+  return (
+    <TrConnectFlow
+      client={api}
+      portfolioId={portfolioId}
+      cashCounted={cashCounted}
+      initial={connection}
+      onChanged={handleChanged}
+    />
+  );
+}

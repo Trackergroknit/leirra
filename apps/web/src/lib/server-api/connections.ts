@@ -1,0 +1,23 @@
+// 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+import type { TrConnection, IbkrConnection } from "@portfolio/api-client";
+import { getServerApi } from "./_shared";
+
+export async function loadTrConnection(): Promise<TrConnection | null> {
+  const api = await getServerApi();
+  if (!api) return null;
+  try {
+    return await api.getTrConnection();
+  } catch {
+    return null;
+  }
+}
+
+export async function loadIbkrConnection(): Promise<IbkrConnection | null> {
+  const api = await getServerApi();
+  if (!api) return null;
+  try {
+    return await api.getIbkrConnection();
+  } catch {
+    return null;
+  }
+}

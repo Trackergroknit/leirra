@@ -1,0 +1,16 @@
+# 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+**/node_modules
+**/dist
+**/.next
+**/.turbo
+**/coverage
+**/.vitest-cache
+**/data
+.git
+.github
+.claude
+**/*.db
+.env
+.env.*
+!.env.example
+**/*.md

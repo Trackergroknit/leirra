@@ -1,0 +1,96 @@
+# Optional local Postgres + MinIO — NOT needed for the default dev flow, which uses
+# embedded PGlite (DATABASE_URL=pglite://…) and local-folder storage
+# (STORAGE_PROVIDER=folder), both configured by `cp .env.example .env`. Use this compose
+# file only if you want Postgres-parity dev instead (real Postgres/MinIO in containers):
+#
+#   docker compose up -d postgres minio   # then point DATABASE_URL/STORAGE_* at them
+#   make dev                              # run API + web with hot reload
+#
+# Optional profiles:
+#   docker compose --profile full up      # also build + run the API container
+#   docker compose --profile ollama up -d ollama   # local vision-model fallback
+#
+# Authentik is NOT run here — point the API at your existing self-hosted instance
+# via AUTHENTIK_ISSUER (see .env.example), or use DEV_AUTH_TOKEN/AUTH_LOCAL_SECRET to
+# skip it entirely in dev.
+#
+# Explicit project name: without one, compose derives the project name from the
+# directory ("pocket-portfolio-tracker"), which is also what docker-compose.prod.yml
+# resolves to when it's deployed from this same checkout. That collision means a bare
+# `docker compose ps`/`down`/`--profile full up` here could see or touch the live prod
+# containers. Pinning a distinct name keeps this dev stack in its own project,
+# regardless of directory. If you already have local Postgres-parity volumes from
+# before this change, they're now orphaned under the old "pocket-portfolio-tracker_*"
+# names — safe to remove: `make dev-clean-legacy-volumes`.
+name: pocket-dev
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: portfolio
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d portfolio"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # S3-compatible object storage (screenshots) — local stand-in for Supabase Storage.
+  minio:
+    image: minio/minio
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - miniodata:/data
+
+  # The API container. Usually you run `npm run dev` instead; enable with --profile full.
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    environment:
+      NODE_ENV: development
+      PORT: "3000"
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/portfolio
+      # Opt-in rotating file logs inside the container (see LOG_DIR in .env.example).
+      # Unset by default — journald/CloudWatch already capture container stdout in most
+      # setups. Set LOG_DIR in your shell or root .env before `docker compose --profile
+      # full up` to also persist rotating logs into the apilogs volume below.
+      LOG_DIR: ${LOG_DIR:-}
+    ports:
+      - "3000:3000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - apilogs:/app/logs
+    profiles:
+      - full
+
+  # Local vision-model fallback for screenshot parsing (Qwen2.5-VL via Ollama).
+  # Also runnable on a separate RTX box; the API points at it via OLLAMA_BASE_URL.
+  ollama:
+    image: ollama/ollama
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollamadata:/root/.ollama
+    profiles:
+      - ollama
+
+volumes:
+  pgdata:
+  miniodata:
+  ollamadata:
+  apilogs:
